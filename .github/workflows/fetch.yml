@@ -1,9 +1,13 @@
-name: fetch-market-snapshot
+name: fetch-overseas-snapshots
 
-# Runs upstream's real seed scripts on a US runner, then publishes the resulting
-# Redis keys as one JSON file. This machine cannot reach Yahoo (403), so this
-# repo is the "overseas data collector"; scripts/wm-import-snapshot.mjs on the
-# local install replays the snapshot into its own Redis.
+# This machine cannot reach Yahoo (HTTP 403) or most news domains, so an
+# overseas runner becomes the data collector for both:
+#
+#   market — upstream's real seed scripts
+#   news   — the real app container building a digest with working egress
+#
+# Both publish Redis keys as one JSON file per channel; the local install
+# replays them verbatim into its own Redis (scripts/wm-import-snapshot.mjs).
 
 on:
   schedule:
@@ -14,11 +18,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: fetch-market-snapshot
+  group: fetch-overseas-snapshots
   cancel-in-progress: false
 
 jobs:
-  fetch:
+  market:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -34,23 +38,21 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Start throwaway Redis and its REST proxy
+      - name: Start throwaway Redis and the shim
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq redis-server >/dev/null
           redis-server --port 6379 --save '' --appendonly no --daemonize yes
-          mkdir -p /tmp/rproxy && cp upstream/docker/redis-rest-proxy.mjs /tmp/rproxy/
-          cd /tmp/rproxy && npm init -y >/dev/null 2>&1 && npm install redis@4 --no-audit --no-fund >/dev/null 2>&1
-          cd "$GITHUB_WORKSPACE/upstream"
-          PORT=8080 SRH_TOKEN=ci-token SRH_CONNECTION_STRING=redis://127.0.0.1:6379 \
-            nohup node /tmp/rproxy/redis-rest-proxy.mjs > /tmp/proxy.log 2>&1 &
+          cd scripts && npm init -y >/dev/null 2>&1 && npm install redis@4 --no-audit --no-fund >/dev/null 2>&1
+          cd "$GITHUB_WORKSPACE"
+          SHIM_TOKEN=ci-token SHIM_PORT=8080 nohup node scripts/redis-shim.mjs > shim.log 2>&1 &
           for i in $(seq 1 20); do
-            if curl -sf -X POST http://127.0.0.1:8080 \
+            curl -sf -X POST http://127.0.0.1:8080 \
               -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' \
-              -d '["PING"]' | grep -q PONG; then echo 'proxy up'; break; fi
+              -d '["PING"]' | grep -q PONG && { echo 'shim up'; break; }
             sleep 1
           done
-          cat /tmp/proxy.log || true
+          cat shim.log || true
 
       - name: Seed market quotes
         working-directory: upstream
@@ -68,17 +70,87 @@ jobs:
           UPSTASH_ALLOW_INSECURE_HTTP: 'true'
         run: node scripts/seed-commodity-quotes.mjs || true
 
-      - name: Export snapshot
+      - name: Export market snapshot
         env:
           WM_LOCAL_REST_URL: http://127.0.0.1:8080
           WM_LOCAL_REST_TOKEN: ci-token
+          WM_EXPORT_PATTERNS: 'market:*'
+          WM_SNAPSHOT_FILE: data/wm-market-snapshot.json
         run: node scripts/export-snapshot.mjs
 
-      - name: Publish
+      - name: Publish market snapshot
         run: |
           git config user.name 'wm-overseas-fetch'
           git config user.email 'actions@users.noreply.github.com'
           git add data/wm-market-snapshot.json
           git diff --cached --quiet && { echo 'no change'; exit 0; }
-          git commit -m "snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git commit -m "market snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
+
+  news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start throwaway Redis and the shim
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq redis-server >/dev/null
+          redis-server --port 6379 --save '' --appendonly no --daemonize yes
+          cd scripts && npm init -y >/dev/null 2>&1 && npm install redis@4 --no-audit --no-fund >/dev/null 2>&1
+          cd "$GITHUB_WORKSPACE"
+          SHIM_TOKEN=ci-token SHIM_PORT=8080 nohup node scripts/redis-shim.mjs > shim.log 2>&1 &
+          sleep 2
+          curl -s -X POST http://127.0.0.1:8080 \
+            -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' -d '["PING"]'
+
+      - name: Run the app container against that Redis
+        run: |
+          docker pull ghcr.io/koala73/worldmonitor-selfhosted:main
+          docker run -d --name wm --network host \
+            -e UPSTASH_REDIS_REST_URL=http://127.0.0.1:8080 \
+            -e UPSTASH_REDIS_REST_TOKEN=ci-token \
+            -e UPSTASH_ALLOW_INSECURE_HTTP=true \
+            -e WM_SESSION_SECRET=ci-only-not-a-secret \
+            -e RELAY_SHARED_SECRET=ci-only-not-a-secret \
+            -e LOCAL_API_MODE=docker \
+            -e LOCAL_API_PORT=46123 \
+            ghcr.io/koala73/worldmonitor-selfhosted:main
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ || true)
+            [ "$code" = "200" ] && { echo "app up"; break; }
+            sleep 2
+          done
+          docker logs wm --tail 20 || true
+
+      - name: Build digests (several rounds warm the feed cache)
+        run: |
+          for round in 1 2 3 4; do
+            echo "round $round"
+            curl -s -m 120 "http://127.0.0.1:8080/api/news/v1/list-feed-digest?variant=full&lang=en&public=1" \
+              -o /tmp/digest-$round.json || true
+            node -e "
+              const fs=require('fs');
+              try{const j=JSON.parse(fs.readFileSync('/tmp/digest-$round.json','utf8'));
+                console.log('items',j.coverage&&j.coverage.itemsServed,'feeds',j.coverage&&j.coverage.feedCompleted,'state',j.coverage&&j.coverage.state);}
+              catch(e){console.log('unreadable response');}
+            "
+          done
+
+      - name: Export news snapshot
+        env:
+          WM_LOCAL_REST_URL: http://127.0.0.1:8080
+          WM_LOCAL_REST_TOKEN: ci-token
+          WM_EXPORT_PATTERNS: 'news:digest:*,rss:feed:v11:full:*'
+          WM_SNAPSHOT_FILE: data/wm-news-snapshot.json
+        run: node scripts/export-snapshot.mjs
+
+      - name: Publish news snapshot
+        run: |
+          git config user.name 'wm-overseas-fetch'
+          git config user.email 'actions@users.noreply.github.com'
+          git add data/wm-news-snapshot.json
+          git diff --cached --quiet && { echo 'no change'; exit 0; }
+          git commit -m "news snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
           git push
