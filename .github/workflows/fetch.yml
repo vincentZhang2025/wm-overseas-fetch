@@ -100,16 +100,17 @@ jobs:
           redis-server --port 6379 --save '' --appendonly no --daemonize yes
           cd scripts && npm init -y >/dev/null 2>&1 && npm install redis@4 --no-audit --no-fund >/dev/null 2>&1
           cd "$GITHUB_WORKSPACE"
-          SHIM_TOKEN=ci-token SHIM_PORT=8080 nohup node scripts/redis-shim.mjs > shim.log 2>&1 &
+          SHIM_TOKEN=ci-token SHIM_PORT=8090 nohup node scripts/redis-shim.mjs > shim.log 2>&1 &
           sleep 2
-          curl -s -X POST http://127.0.0.1:8080 \
+          # 8090, not 8080: the app container's nginx owns 8080 on this host.
+          curl -s -X POST http://127.0.0.1:8090 \
             -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' -d '["PING"]'
 
       - name: Run the app container against that Redis
         run: |
           docker pull ghcr.io/koala73/worldmonitor-selfhosted:main
           docker run -d --name wm --network host \
-            -e UPSTASH_REDIS_REST_URL=http://127.0.0.1:8080 \
+            -e UPSTASH_REDIS_REST_URL=http://127.0.0.1:8090 \
             -e UPSTASH_REDIS_REST_TOKEN=ci-token \
             -e UPSTASH_ALLOW_INSECURE_HTTP=true \
             -e WM_SESSION_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -140,7 +141,7 @@ jobs:
 
       - name: Export news snapshot
         env:
-          WM_LOCAL_REST_URL: http://127.0.0.1:8080
+          WM_LOCAL_REST_URL: http://127.0.0.1:8090
           WM_LOCAL_REST_TOKEN: ci-token
           WM_EXPORT_PATTERNS: 'news:digest:*,rss:feed:v11:full:*'
           WM_SNAPSHOT_FILE: data/wm-news-snapshot.json
