@@ -112,8 +112,8 @@ jobs:
             -e UPSTASH_REDIS_REST_URL=http://127.0.0.1:8080 \
             -e UPSTASH_REDIS_REST_TOKEN=ci-token \
             -e UPSTASH_ALLOW_INSECURE_HTTP=true \
-            -e WM_SESSION_SECRET=ci-only-not-a-secret \
-            -e RELAY_SHARED_SECRET=ci-only-not-a-secret \
+            -e WM_SESSION_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            -e RELAY_SHARED_SECRET=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
             -e LOCAL_API_MODE=docker \
             -e LOCAL_API_PORT=46123 \
             ghcr.io/koala73/worldmonitor-selfhosted:main
