@@ -127,16 +127,20 @@ jobs:
 
       - name: Build digests (several rounds warm the feed cache)
         run: |
-          for round in 1 2 3 4; do
-            echo "round $round"
-            curl -s -m 120 "http://127.0.0.1:8080/api/news/v1/list-feed-digest?variant=full&lang=en&public=1" \
-              -o /tmp/digest-$round.json || true
-            node -e "
-              const fs=require('fs');
-              try{const j=JSON.parse(fs.readFileSync('/tmp/digest-$round.json','utf8'));
-                console.log('items',j.coverage&&j.coverage.itemsServed,'feeds',j.coverage&&j.coverage.feedCompleted,'state',j.coverage&&j.coverage.state);}
-              catch(e){console.log('unreadable response');}
-            "
+          # Both languages: the local install serves zh, and a snapshot for the
+          # wrong lang is a different Redis key, i.e. invisible to it.
+          for lang in en zh; do
+            for round in 1 2 3; do
+              echo "$lang round $round"
+              curl -s -m 120 "http://127.0.0.1:8080/api/news/v1/list-feed-digest?variant=full&lang=$lang&public=1" \
+                -o /tmp/digest-$lang-$round.json || true
+              node -e "
+                const fs=require('fs');
+                try{const j=JSON.parse(fs.readFileSync('/tmp/digest-$lang-$round.json','utf8'));
+                  console.log('items',j.coverage&&j.coverage.itemsServed,'feeds',j.coverage&&j.coverage.feedCompleted,'state',j.coverage&&j.coverage.state);}
+                catch(e){console.log('unreadable response');}
+              "
+            done
           done
 
       - name: Export news snapshot
