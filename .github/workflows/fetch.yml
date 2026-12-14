@@ -1,0 +1,84 @@
+name: fetch-market-snapshot
+
+# Runs upstream's real seed scripts on a US runner, then publishes the resulting
+# Redis keys as one JSON file. This machine cannot reach Yahoo (403), so this
+# repo is the "overseas data collector"; scripts/wm-import-snapshot.mjs on the
+# local install replays the snapshot into its own Redis.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fetch-market-snapshot
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out upstream seeds
+        uses: actions/checkout@v4
+        with:
+          repository: koala73/worldmonitor
+          path: upstream
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Start throwaway Redis and its REST proxy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq redis-server >/dev/null
+          redis-server --port 6379 --save '' --appendonly no --daemonize yes
+          mkdir -p /tmp/rproxy && cp upstream/docker/redis-rest-proxy.mjs /tmp/rproxy/
+          cd /tmp/rproxy && npm init -y >/dev/null 2>&1 && npm install redis@4 --no-audit --no-fund >/dev/null 2>&1
+          cd "$GITHUB_WORKSPACE/upstream"
+          PORT=8080 SRH_TOKEN=ci-token SRH_CONNECTION_STRING=redis://127.0.0.1:6379 \
+            nohup node /tmp/rproxy/redis-rest-proxy.mjs > /tmp/proxy.log 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -sf -X POST http://127.0.0.1:8080 \
+              -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' \
+              -d '["PING"]' | grep -q PONG; then echo 'proxy up'; break; fi
+            sleep 1
+          done
+          cat /tmp/proxy.log || true
+
+      - name: Seed market quotes
+        working-directory: upstream
+        env:
+          UPSTASH_REDIS_REST_URL: http://127.0.0.1:8080
+          UPSTASH_REDIS_REST_TOKEN: ci-token
+          UPSTASH_ALLOW_INSECURE_HTTP: 'true'
+        run: node scripts/seed-market-quotes.mjs || true
+
+      - name: Seed commodity quotes
+        working-directory: upstream
+        env:
+          UPSTASH_REDIS_REST_URL: http://127.0.0.1:8080
+          UPSTASH_REDIS_REST_TOKEN: ci-token
+          UPSTASH_ALLOW_INSECURE_HTTP: 'true'
+        run: node scripts/seed-commodity-quotes.mjs || true
+
+      - name: Export snapshot
+        env:
+          WM_LOCAL_REST_URL: http://127.0.0.1:8080
+          WM_LOCAL_REST_TOKEN: ci-token
+        run: node scripts/export-snapshot.mjs
+
+      - name: Publish
+        run: |
+          git config user.name 'wm-overseas-fetch'
+          git config user.email 'actions@users.noreply.github.com'
+          git add data/wm-market-snapshot.json
+          git diff --cached --quiet && { echo 'no change'; exit 0; }
+          git commit -m "snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
